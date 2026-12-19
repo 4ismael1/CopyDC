@@ -84,6 +84,24 @@ Después inicia el bot:
 python main.py
 ```
 
+## GPT Live en Discord
+
+Instala el soporte de voz con `python -m pip install '.[voice]'`, agrega
+`OPENAI_API_KEY` al `.env` del bot y reinícialo. La clave debe pertenecer a un
+proyecto de la API con acceso a `gpt-live-1.2`. El bot necesita permisos para
+conectarse, hablar y publicar en el chat del canal de voz. En Linux, instala
+también `libopus` si el sistema no lo incluye.
+
+- La cuenta configurada en `OWNER_ID` entra al canal y escribe `c!live` para
+  iniciar la sesión y compartir su voz. `c!livestop` termina la sesión. Si el
+  propietario sale del canal, el bot también se desconecta.
+- El modelo recibe los nombres visibles de las personas presentes para adaptar
+  el saludo. Los demás participantes pueden usar los botones del chat de voz
+  para habilitar o retirar el envío de su audio a OpenAI durante esa sesión.
+- El bot identifica al hablante por la cuenta de Discord y envía una voz a la
+  vez cuando varias personas hablan juntas. Las respuestas se reproducen en el
+  canal. CopyDC no guarda grabaciones ni transcripciones.
+
 ## Convertir una imagen en sticker
 
 Responde a una imagen adjunta con `c!sticker [nombre]` (alias `stickers` / `stk`).
