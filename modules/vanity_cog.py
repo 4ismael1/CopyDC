@@ -93,6 +93,44 @@ class VanityCog(commands.Cog):
         self._settings_cache = {}
         self._codes_cache = {}
         self._cache_ttl_sec = 30.0
+        self._blocked: dict[int, set[tuple[str, int]]] = {}
+
+    def _warn_once(self, guild_id: int, kind: str, target_id: int):
+        blocked = self._blocked.setdefault(guild_id, set())
+        if (kind, target_id) in blocked:
+            return
+        blocked.add((kind, target_id))
+        log.warning(
+            "Vanity bloqueado en guild=%s %s=%s. Revisa los permisos y la jerarquía del bot.",
+            guild_id, kind, target_id,
+        )
+
+    @commands.Cog.listener()
+    async def on_guild_remove(self, guild):
+        self._blocked.pop(guild.id, None)
+
+    async def _change_role(self, member, role, *, add, reason):
+        guild = member.guild
+        if not guild.me.guild_permissions.manage_roles or not role.is_assignable():
+            self._warn_once(guild.id, "rol", role.id)
+            return False
+        try:
+            await change_roles(member, role, add=add, reason=reason)
+        except discord.Forbidden:
+            self._warn_once(guild.id, "rol", role.id)
+            return False
+        if guild.id in self._blocked:
+            self._blocked[guild.id].discard(("rol", role.id))
+        return True
+
+    async def _notify(self, channel, embed):
+        try:
+            await channel.send(embed=embed)
+        except discord.Forbidden:
+            self._warn_once(channel.guild.id, "canal", channel.id)
+        else:
+            if channel.guild.id in self._blocked:
+                self._blocked[channel.guild.id].discard(("canal", channel.id))
 
     def _invalidate_guild_cache(self, guild_id: int):
         self._settings_cache.pop(guild_id, None)
@@ -250,22 +288,19 @@ class VanityCog(commands.Cog):
                     stale_roles = [
                         old_role for old_role in current_vanity_roles if old_role.id != matched_role_id
                     ]
-                    if stale_roles:
-                        await change_roles(after, *stale_roles, add=False, reason="Cambió de vanity")
+                    for old_role in stale_roles:
+                        if not await self._change_role(after, old_role, add=False, reason="Cambió de vanity"):
+                            return
 
                     role_was_added = role not in after.roles
                     if role_was_added:
-                        await change_roles(after, role, add=True, reason=f"Vanity: {matched_vanity}")
+                        role_was_added = await self._change_role(
+                            after, role, add=True, reason=f"Vanity: {matched_vanity}"
+                        )
 
                     if role_was_added and channel:
                         embed = self.build_embed(settings, after, matched_vanity, role, is_add=True)
-                        await channel.send(embed=embed)
-                except discord.Forbidden:
-                    log.warning(
-                        "No pude reconciliar roles de vanity en guild=%s member=%s por jerarquía o permisos.",
-                        after.guild.id,
-                        after.id,
-                    )
+                        await self._notify(channel, embed)
                 except discord.HTTPException as exc:
                     log.warning(
                         "Discord rechazó una operación de vanity en guild=%s member=%s: %s",
@@ -280,7 +315,8 @@ class VanityCog(commands.Cog):
                     vanity_for_role = next(
                         (vc["vanity_code"] for vc in vanity_codes if vc["role_id"] == role.id), "vanity"
                     )
-                    await change_roles(after, role, add=False, reason="Vanity removida")
+                    if not await self._change_role(after, role, add=False, reason="Vanity removida"):
+                        continue
 
                     # Enviar embed de removido si está habilitado
                     if settings.get("remove_enabled"):
@@ -290,13 +326,7 @@ class VanityCog(commands.Cog):
                         )
                         if remove_channel:
                             embed = self.build_embed(settings, after, vanity_for_role, role, is_add=False)
-                            await remove_channel.send(embed=embed)
-                except discord.Forbidden:
-                    log.warning(
-                        "No pude retirar un rol de vanity en guild=%s member=%s.",
-                        after.guild.id,
-                        after.id,
-                    )
+                            await self._notify(remove_channel, embed)
                 except discord.HTTPException as exc:
                     log.warning(
                         "Discord rechazó el retiro de vanity en guild=%s member=%s: %s",
