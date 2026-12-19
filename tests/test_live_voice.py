@@ -30,13 +30,17 @@ async def test_delayed_welcome_and_reconnect():
     cog = LiveVoice()
     call = cog.call = LiveCall(channel, 1)
     await cog.on_voice_state_update(member, outside, inside)
+    assert member.id in call.allowed
     assert call.welcome(call.arrivals[2] - 0.1) is None
     await cog.on_voice_state_update(member, inside, outside)
+    assert member.id not in call.allowed
     assert not call.arrivals
     await cog.on_voice_state_update(member, outside, inside)
     assert "Wizz" in call.welcome(call.arrivals[2])
+    call.opted_out.add(member.id)
     await cog.on_voice_state_update(member, inside, outside)
     await cog.on_voice_state_update(member, outside, inside)
+    assert member.id not in call.allowed
     assert not call.arrivals
 
 

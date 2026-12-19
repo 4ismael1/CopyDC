@@ -130,6 +130,7 @@ class LiveCall:
         self.channel = channel
         self.owner_id = owner_id
         self.allowed = {owner_id}
+        self.opted_out = set()
         self.frames: dict[int, deque[bytes]] = {}
         self.stop = asyncio.Event()
         self.reason = "Sesión activa"
@@ -362,50 +363,6 @@ class LiveCall:
             await asyncio.gather(receiver, sender, stopper, return_exceptions=True)
 
 
-class Participation(discord.ui.View):
-    def __init__(self, call: LiveCall):
-        super().__init__(timeout=None)
-        self.call = call
-
-    async def interaction_check(self, interaction: discord.Interaction) -> bool:
-        member = interaction.user
-        if (
-            not self.call.stop.is_set()
-            and isinstance(member, discord.Member)
-            and member.id in self.call.channel.voice_states
-        ):
-            return True
-        await interaction.response.send_message(
-            "Entra al canal de voz durante la sesión para participar.", ephemeral=True
-        )
-        return False
-
-    @discord.ui.button(label="Compartir mi voz con OpenAI", style=discord.ButtonStyle.primary)
-    async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        self.call.allow(interaction.user.id, True)
-        await interaction.response.send_message(
-            "Micrófono habilitado. Habla unos segundos y pulsa «Comprobar mi voz» para verificar la señal.",
-            ephemeral=True,
-        )
-
-    @discord.ui.button(label="Comprobar mi voz", style=discord.ButtonStyle.secondary)
-    async def check_voice(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        uid = interaction.user.id
-        if uid not in self.call.allowed:
-            result = "Pulsa «Compartir mi voz con OpenAI» para activar tu micrófono."
-        elif uid in self.call.received_users:
-            elapsed = int(time.monotonic() - self.call.received_users[uid])
-            result = f"Recibí señal de tu micrófono hace {elapsed} s."
-        else:
-            result = "Tu micrófono está habilitado, pero aún no recibí señal de tu cuenta."
-        await interaction.response.send_message(result, ephemeral=True)
-
-    @discord.ui.button(label="Dejar de compartir", style=discord.ButtonStyle.secondary)
-    async def leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
-        self.call.allow(interaction.user.id, False)
-        await interaction.response.send_message("Micrófono deshabilitado para GPT Live.", ephemeral=True)
-
-
 class LiveVoice(commands.Cog):
     def __init__(self):
         self.call: LiveCall | None = None
@@ -447,8 +404,7 @@ class LiveVoice(commands.Cog):
         call.task = asyncio.create_task(self.run_call(ctx, call, api_key, voice_recv))
 
     async def run_call(self, ctx: commands.Context, call: LiveCall, api_key: str, voice_recv) -> None:
-        voice = notice = None
-        view = Participation(call)
+        voice = None
         loop = asyncio.get_running_loop()
 
         def audio_finished(error: Exception | None) -> None:
@@ -510,11 +466,7 @@ class LiveVoice(commands.Cog):
                 if call.stop.is_set():
                     return
                 call.visits, note = await asyncio.to_thread(server_memory, call.channel.guild.id)
-                notice = await call.channel.send(
-                    "🤖 GPT Live está en este canal. Al iniciar, el propietario comparte su micrófono con OpenAI. "
-                    "Para que te escuche, pulsa **Compartir mi voz con OpenAI**. Puedes dejar de compartir cuando quieras. Mía recuerda las participaciones por servidor.",
-                    view=view,
-                )
+                call.allowed.update(m.id for m in call.channel.members if not m.bot)
                 members = [member.display_name[:80] for member in call.channel.members if not member.bot]
                 familiar = [m.display_name for m in call.channel.members if m.id in call.visits]
                 call.arrivals.clear()
@@ -574,7 +526,6 @@ class LiveVoice(commands.Cog):
         finally:
             call.finish("La sesión terminó inesperadamente.")
             self.last_report = self.report(call)
-            view.stop()
             try:
                 if voice:
                     with suppress(discord.DiscordException, OSError):
@@ -588,13 +539,25 @@ class LiveVoice(commands.Cog):
                     )
                 except Exception:
                     log.exception("No se pudo guardar la memoria de Mía")
-            if notice:
-                with suppress(discord.HTTPException):
-                    await notice.edit(
-                        content=f"La sesión de voz de GPT Live terminó. {call.reason}",
-                        view=None,
-                        allowed_mentions=discord.AllowedMentions.none(),
-                    )
+
+
+    @discord.app_commands.command(name="mivoz", description="Pausa o reanuda tu voz para Mía en esta llamada")
+    @discord.app_commands.guild_only()
+    async def my_voice(self, interaction: discord.Interaction):
+        call = self.call
+        uid = interaction.user.id
+        if not call or not call.voice or call.stop.is_set() or uid not in call.channel.voice_states:
+            await interaction.response.send_message("No estás en una llamada con Mía.", ephemeral=True)
+            return
+        if uid in call.opted_out:
+            call.opted_out.remove(uid)
+            call.allow(uid, True)
+            result = "Mía vuelve a escucharte."
+        else:
+            call.opted_out.add(uid)
+            call.allow(uid, False)
+            result = "Mía dejó de escucharte durante esta sesión."
+        await interaction.response.send_message(result, ephemeral=True)
 
     @commands.command(name="liveprueba", hidden=True)
     @commands.is_owner()
@@ -612,7 +575,7 @@ class LiveVoice(commands.Cog):
             await ctx.reply("Inicia una sesión en tu canal y espera a que esté lista.", mention_author=False)
             return
         if call.owner_id not in call.allowed:
-            await ctx.reply("Activa primero tu voz en el chat del canal.", mention_author=False)
+            await ctx.reply("Activa primero tu voz con /mivoz.", mention_author=False)
             return
         call.testing = True
         try:
@@ -664,7 +627,7 @@ class LiveVoice(commands.Cog):
         for member in call.channel.members:
             if member.bot:
                 continue
-            status = "pendiente de activar"
+            status = "en pausa"
             if member.id in call.allowed:
                 timestamp = call.received_users.get(member.id)
                 status = f"señal {age(timestamp)}" if timestamp else "activo sin señal"
@@ -723,7 +686,6 @@ class LiveVoice(commands.Cog):
         call = self.call
         call.finish("El propietario terminó la llamada.")
         await call.task
-        await ctx.reply("GPT Live se desconectó.", mention_author=False)
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -732,6 +694,8 @@ class LiveVoice(commands.Cog):
         call = self.call
         if call and not member.bot and before.channel != call.channel and after.channel == call.channel:
             now = asyncio.get_running_loop().time()
+            if member.id not in call.opted_out:
+                call.allow(member.id, True)
             if now - call.last_welcome.get(member.id, -60) >= 60:
                 call.arrivals[member.id] = now + 1.5
         if call and before.channel == call.channel and after.channel != call.channel:
