@@ -92,7 +92,7 @@ class LiveCall:
         self.playback = LivePlayback()
         configured_voice = os.getenv("OPENAI_LIVE_VOICE", "").strip().lower()
         # Migrate the old default even on hosts that copied it into their environment.
-        self.voice_name = "calandria" if configured_voice in ("", "luciernaga") else configured_voice
+        self.voice_name = "destello" if configured_voice in ("", "luciernaga", "calandria") else configured_voice
         self.greeting = ""
         self.voice = None
         self.playing = False
