@@ -28,11 +28,13 @@ async def test_playback_silence_and_restart():
     pcm = struct.pack("<h", 1000) * (LIVE_FRAME // 2)
 
     async def events():
-        for chunk in (bytes(LIVE_FRAME), pcm, pcm):
+        noise = struct.pack("<h", -1) * (LIVE_FRAME // 2)
+        for chunk in (bytes(LIVE_FRAME), noise, pcm, pcm):
             event = {"type": "session.output_audio.delta", "delta": base64.b64encode(chunk).decode()}
             yield SimpleNamespace(type=aiohttp.WSMsgType.TEXT, json=lambda event=event: event)
-            if not any(chunk):
+            if chunk != pcm:
                 call.voice.play.assert_not_called()
+                assert not call.heard_output
                 continue
             assert call.playback.read() == pcm * 4
             for _ in range(6):
