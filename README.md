@@ -86,7 +86,7 @@ python main.py
 
 ## GPT Live en Discord
 
-Mía usa la voz Senda y saluda a quienes entran al canal. Al cerrar la llamada,
+Mía usa la voz Marin y saluda a quienes entran al canal. Al cerrar la llamada,
 guarda en SQLite un contador por cuenta y servidor para reconocer a quienes
 participaron. El propietario puede consultar la memoria con `c!livememoria`,
 reemplazar la nota compartida con `c!livememoria Jugamos Strinova los viernes`
