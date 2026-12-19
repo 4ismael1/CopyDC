@@ -63,6 +63,7 @@ class LiveCall:
         self.allowed = {owner_id}
         self.frames: dict[int, deque[bytes]] = {}
         self.stop = asyncio.Event()
+        self.reason = "Sesión activa"
         self.playback = LivePlayback()
         self.voice = None
         self.playing = False
@@ -75,6 +76,11 @@ class LiveCall:
         self.speaker: int | None = None
         self.last_voice = 0.0
         self.task: asyncio.Task | None = None
+
+    def finish(self, reason: str) -> None:
+        if not self.stop.is_set():
+            self.reason = reason
+            self.stop.set()
 
     def allow(self, user_id: int, enabled: bool) -> None:
         if enabled:
@@ -128,7 +134,8 @@ class LiveCall:
                     }
                 )
             if not self.heard_output and now - start > 20:
-                raise RuntimeError("GPT Live no devolvió voz tras solicitar el saludo")
+                self.finish("OpenAI no devolvió voz en 20 segundos tras dos intentos de saludo.")
+                return
             speaker, pcm = self.next_frame(now)
             if speaker is not None and speaker != announced and pcm != SILENCE:
                 member = self.channel.guild.get_member(speaker)
@@ -160,7 +167,7 @@ class LiveCall:
     def play_pending(self, error=None) -> None:
         if error:
             log.warning("Falló la reproducción de Discord: %s", error)
-            self.stop.set()
+            self.finish(f"Falló la reproducción de Discord ({type(error).__name__}).")
         if self.stop.is_set() or self.playing:
             return
         with self.playback.lock:
@@ -191,9 +198,10 @@ class LiveCall:
                 self.transcribed = True
                 self.last_text = time.monotonic()
             elif event["type"] == "session.closed":
-                self.stop.set()
+                self.finish("OpenAI cerró la sesión.")
                 return
             elif event["type"] == "error":
+                self.finish(f"Error de OpenAI: {event.get('error', {}).get('code')}.")
                 raise RuntimeError(f"OpenAI Live error: {event.get('error', {}).get('code')}")
         raise RuntimeError("OpenAI Live socket closed unexpectedly")
 
@@ -250,6 +258,7 @@ class Participation(discord.ui.View):
 class LiveVoice(commands.Cog):
     def __init__(self):
         self.call: LiveCall | None = None
+        self.last_report = "No hay sesión activa ni diagnóstico anterior."
 
     @commands.command(name="live", hidden=True)
     @commands.is_owner()
@@ -286,7 +295,8 @@ class LiveVoice(commands.Cog):
         def audio_finished(error: Exception | None) -> None:
             if error is not None:
                 log.warning("Se interrumpió el audio de Discord: %s", error)
-            loop.call_soon_threadsafe(call.stop.set)
+            detail = type(error).__name__ if error else "fin de recepción"
+            loop.call_soon_threadsafe(call.finish, f"Discord dejó de recibir audio ({detail}).")
 
         class Sink(voice_recv.AudioSink):
             def wants_opus(self) -> bool:
@@ -357,12 +367,14 @@ class LiveVoice(commands.Cog):
                 )
                 started = await ws.receive_json(timeout=15)
                 if started.get("type") != "session.started":
+                    call.finish(f"OpenAI rechazó el inicio: {started.get('error', {}).get('code')}.")
                     raise RuntimeError(f"OpenAI Live startup failed: {started.get('error', {}).get('code')}")
                 if not call.stop.is_set():
                     call.voice = voice
                     voice.listen(Sink(), after=audio_finished)
                 await call.bridge(ws)
         except (aiohttp.ClientError, discord.DiscordException, OSError, RuntimeError, ValueError) as exc:
+            call.finish(f"Error de conexión o audio ({type(exc).__name__}).")
             log.warning("Falló la sesión de voz GPT Live: %s", exc)
             await ctx.reply(
                 f"Se cerró GPT Live ({type(exc).__name__}). Audio de Discord recibido: "
@@ -372,7 +384,8 @@ class LiveVoice(commands.Cog):
                 mention_author=False,
             )
         finally:
-            call.stop.set()
+            call.finish("La sesión terminó inesperadamente.")
+            self.last_report = self.report(call)
             view.stop()
             try:
                 if voice:
@@ -382,24 +395,35 @@ class LiveVoice(commands.Cog):
                 self.call = None
             if notice:
                 with suppress(discord.HTTPException):
-                    await notice.edit(content="La sesión de voz de GPT Live terminó.", view=None)
+                    await notice.edit(
+                        content=f"La sesión de voz de GPT Live terminó. {call.reason}",
+                        view=None,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
 
     @commands.command(name="livestatus", hidden=True)
     @commands.is_owner()
     async def live_status(self, ctx: commands.Context) -> None:
         call = self.call
-        if not call or not call.voice:
-            await ctx.reply("GPT Live está conectando." if call else "No hay sesión activa.", mention_author=False)
-            return
+        await ctx.reply(
+            self.report(call) if call else self.last_report,
+            mention_author=False,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+    @staticmethod
+    def report(call: LiveCall) -> str:
+        if not call.voice:
+            return call.reason if call.stop.is_set() else "GPT Live está conectando."
 
         def age(timestamp):
             return "nunca" if timestamp is None else f"hace {int(time.monotonic() - timestamp)} s"
 
         reader = getattr(call.voice, "_reader", None)
         health = reader.health() if hasattr(reader, "health") else {}
-        state = call.channel.guild.me.voice
-        await ctx.reply(
-            "**Diagnóstico GPT Live**\n"
+        state = getattr(call.channel.guild.me, "voice", None)
+        return (
+            f"**Diagnóstico GPT Live** · {call.reason}\n"
             f"Recepción de Discord activa: {'sí' if call.voice.is_listening() else 'no'} · "
             f"Bot ensordecido: {'sí' if state and (state.deaf or state.self_deaf) else 'no'}\n"
             f"Tu voz habilitada: {'sí' if call.owner_id in call.allowed else 'no'} · "
@@ -407,8 +431,7 @@ class LiveVoice(commands.Cog):
             f"Errores de audio: {health.get('crypto_errors', 'N/D')} · DAVE: {health.get('dave_failures', 'N/D')}\n"
             f"Último envío de tu voz a OpenAI: {age(call.last_sent)}\n"
             f"Última transcripción del canal: {age(call.last_text)}\n"
-            f"Último audio con señal de OpenAI: {age(call.last_output)}",
-            mention_author=False,
+            f"Último audio con señal de OpenAI: {age(call.last_output)}"
         )
 
     @commands.command(name="livestop", hidden=True)
@@ -418,7 +441,7 @@ class LiveVoice(commands.Cog):
             await ctx.reply("No hay una sesión GPT Live activa.", mention_author=False)
             return
         call = self.call
-        call.stop.set()
+        call.finish("El propietario terminó la llamada.")
         await call.task
         await ctx.reply("GPT Live se desconectó.", mention_author=False)
 
@@ -430,11 +453,15 @@ class LiveVoice(commands.Cog):
         if call and before.channel == call.channel and after.channel != call.channel:
             call.allow(member.id, False)
             if member.id == call.owner_id or member == member.guild.me:
-                call.stop.set()
+                call.finish(
+                    "El propietario salió del canal."
+                    if member.id == call.owner_id
+                    else "El bot salió del canal."
+                )
 
     async def cog_unload(self) -> None:
         if self.call:
-            self.call.stop.set()
+            self.call.finish("Se descargó el módulo de voz.")
             await self.call.task
 
 
