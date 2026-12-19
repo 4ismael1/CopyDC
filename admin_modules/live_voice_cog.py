@@ -14,6 +14,7 @@ from threading import Lock
 import aiohttp
 import discord
 from discord.ext import commands
+from discord.voice_state import VoiceConnectionState
 
 log = logging.getLogger(__name__)
 LIVE_URL = "wss://api.openai.com/v1/live/sessions"
@@ -21,6 +22,19 @@ FRAME_SECONDS = 0.020
 LIVE_FRAME = 960  # 20 ms, 24 kHz, mono, signed PCM16LE.
 DISCORD_FRAME = 3840  # 20 ms, 48 kHz, stereo, signed PCM16LE.
 SILENCE = bytes(LIVE_FRAME)
+
+
+class LiveConnection(VoiceConnectionState):
+    sent = 0
+    failed = 0
+
+    def send_packet(self, packet: bytes) -> None:
+        try:
+            super().send_packet(packet)
+        except OSError:
+            self.failed += 1
+            raise
+        self.sent += 1
 
 
 def to_live_pcm(pcm: bytes) -> bytes:
@@ -164,8 +178,6 @@ class LiveCall:
                 break
             if speaker not in self.allowed:
                 pcm = SILENCE
-            elif pcm != SILENCE:
-                pcm = audioop.mul(pcm, 2, 2.0)
             await ws.send_json(
                 {"type": "session.input_audio.append", "audio": base64.b64encode(pcm).decode("ascii")}
             )
@@ -326,7 +338,34 @@ class LiveVoice(commands.Cog):
             def cleanup(self) -> None:
                 pass
 
+        class LiveClient(voice_recv.VoiceRecvClient):
+            def create_connection_state(self):
+                from discord.ext.voice_recv.gateway import hook
+
+                return LiveConnection(self, hook=hook)
+
         try:
+            for attempt in range(2):
+                if call.stop.is_set():
+                    return
+                voice = await call.channel.connect(
+                    cls=LiveClient, timeout=15, reconnect=False, self_deaf=False, self_mute=False
+                )
+                try:
+                    async with asyncio.timeout(8):
+                        while not voice._connection.can_encrypt:
+                            if call.stop.is_set():
+                                return
+                            await asyncio.sleep(0.1)
+                    break
+                except TimeoutError:
+                    if attempt:
+                        call.finish("Discord no completó la conexión de voz DAVE tras reconectar.")
+                        await ctx.reply(call.reason, mention_author=False)
+                        return
+                    await voice.disconnect(force=True)
+                    voice = None
+                    await asyncio.sleep(1)
             async with (
                 aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(sock_connect=10)) as http,
                 http.ws_connect(
@@ -335,13 +374,6 @@ class LiveVoice(commands.Cog):
                     heartbeat=20,
                 ) as ws,
             ):
-                voice = await call.channel.connect(
-                    cls=voice_recv.VoiceRecvClient,
-                    timeout=15,
-                    reconnect=False,
-                    self_deaf=False,
-                    self_mute=False,
-                )
                 if call.stop.is_set():
                     return
                 notice = await call.channel.send(
@@ -481,6 +513,7 @@ class LiveVoice(commands.Cog):
         reader = getattr(call.voice, "_reader", None)
         health = reader.health() if hasattr(reader, "health") else {}
         state = getattr(call.channel.guild.me, "voice", None)
+        connection = call.voice._connection
         return (
             f"**Diagnóstico GPT Live** · {call.reason}\n"
             f"Recepción de Discord activa: {'sí' if call.voice.is_listening() else 'no'} · "
@@ -488,6 +521,8 @@ class LiveVoice(commands.Cog):
             f"Tu voz habilitada: {'sí' if call.owner_id in call.allowed else 'no'} · "
             f"Bloques recibidos de ti: {call.owner_frames} · Pico: {call.owner_peak}/32768\n"
             f"Errores de audio: {health.get('crypto_errors', 'N/D')} · DAVE: {health.get('dave_failures', 'N/D')}\n"
+            f"DAVE listo: {'sí' if connection.can_encrypt else 'no'} · "
+            f"UDP enviados: {connection.sent} · Fallidos: {connection.failed}\n"
             f"Paquetes de Discord: {health.get('decrypt_ok', 'N/D')} · Bot silenciado: "
             f"{'sí' if state and (state.mute or state.self_mute or state.suppress) else 'no'}\n"
             f"Permiso para hablar: {'sí' if call.channel.permissions_for(call.channel.guild.me).speak else 'no'} · "
@@ -516,7 +551,7 @@ class LiveVoice(commands.Cog):
         call = self.call
         if call and before.channel == call.channel and after.channel != call.channel:
             call.allow(member.id, False)
-            if member.id == call.owner_id or member == member.guild.me:
+            if member.id == call.owner_id or (member == member.guild.me and call.voice is not None):
                 call.finish(
                     "El propietario salió del canal."
                     if member.id == call.owner_id
