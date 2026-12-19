@@ -96,6 +96,9 @@ class LiveCall:
         self.greeting = ""
         self.voice = None
         self.playing = False
+        self.prebuffer = None
+        self.contributors = set()
+        self.received_users: dict[int, float] = {}
         self.heard_output = False
         self.heard_input = False
         self.transcribed = False
@@ -121,6 +124,7 @@ class LiveCall:
         else:
             self.allowed.discard(user_id)
             self.frames.pop(user_id, None)
+            self.received_users.pop(user_id, None)
 
     def receive_frame(self, user_id: int, pcm: bytes) -> None:
         if not self.stop.is_set() and user_id in self.allowed and pcm:
@@ -131,7 +135,7 @@ class LiveCall:
                 frames.append(pcm[offset : offset + DISCORD_FRAME].ljust(DISCORD_FRAME, b"\0"))
 
     def next_frame(self, now: float) -> tuple[int | None, bytes]:
-        # Hold the floor briefly through packet gaps. Never mix different speakers into one turn.
+        # Keep the dominant speaker for context but forward every enabled microphone.
         speaking = {}
         for user_id, frames in self.frames.items():
             if frames:
@@ -139,14 +143,25 @@ class LiveCall:
                 peak = max(abs(sample) for (sample,) in struct.iter_unpack("<h", pcm))
                 if user_id == self.owner_id:
                     self.owner_peak = max(self.owner_peak, peak)
-                if peak and (len(self.allowed) == 1 or peak >= 32 or user_id == self.speaker):
-                    speaking[user_id] = (peak, pcm)
-        if self.speaker in speaking:
+                if peak >= 16:
+                    speaking[user_id] = (audioop.rms(pcm, 2), pcm)
+        self.contributors = set(speaking)
+        for user_id in speaking:
+            self.received_users[user_id] = time.monotonic()
+        if not speaking:
+            return None, SILENCE
+        strongest = max(speaking, key=lambda uid: speaking[uid][0])
+        if self.speaker not in speaking or (
+            now - self.last_voice >= 0.24 and speaking[strongest][0] > 2 * speaking[self.speaker][0]
+        ):
+            self.speaker = strongest
             self.last_voice = now
-        elif speaking or now - self.last_voice >= 0.24:
-            self.speaker = max(speaking, key=lambda user_id: speaking[user_id][0], default=None)
-            self.last_voice = now if self.speaker is not None else 0.0
-        return self.speaker, speaking.get(self.speaker, (0, SILENCE))[1]
+        if len(speaking) == 1:
+            return self.speaker, speaking[self.speaker][1]
+        samples = [memoryview(frame).cast("h") for _, frame in speaking.values()]
+        mixed = [sum(group) for group in zip(*samples, strict=True)]
+        gain = min(1.0, 32000 / max(1, max(map(abs, mixed))))
+        return self.speaker, struct.pack("<480h", *(round(value * gain) for value in mixed))
 
     async def send_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         loop = asyncio.get_running_loop()
@@ -170,10 +185,10 @@ class LiveCall:
             speaker, pcm = self.next_frame(now)
             if speaker is not None and speaker != announced and pcm != SILENCE:
                 member = self.channel.guild.get_member(speaker)
-                if member is None or member.voice is None or member.voice.channel != self.channel:
+                if speaker not in self.channel.voice_states:
                     self.allow(speaker, False)
                     continue
-                name = json.dumps(member.display_name[:80], ensure_ascii=False)
+                name = json.dumps(member.display_name[:80] if member else "Participante", ensure_ascii=False)
                 await ws.send_json(
                     {
                         "type": "session.thinking.append",
@@ -185,12 +200,12 @@ class LiveCall:
                 self.heard_input = True
             if self.stop.is_set():
                 break
-            if speaker not in self.allowed:
+            if not self.contributors.issubset(self.allowed):
                 pcm = SILENCE
             await ws.send_json(
                 {"type": "session.input_audio.append", "audio": base64.b64encode(pcm).decode("ascii")}
             )
-            if speaker == self.owner_id and pcm != SILENCE:
+            if self.owner_id in self.contributors and pcm != SILENCE:
                 self.last_sent = time.monotonic()
                 self.sent_frames += 1
             deadline = max(deadline + FRAME_SECONDS, loop.time() - 0.04)
@@ -212,7 +227,12 @@ class LiveCall:
             self.play_pending(exc)
 
         self.playing = True
-        self.voice.play(self.playback, after=lambda exc: loop.call_soon_threadsafe(finished, exc))
+        self.voice.play(self.playback, signal_type="voice", expected_packet_loss=0.05,
+                        after=lambda exc: loop.call_soon_threadsafe(finished, exc))
+
+    def start_buffered_audio(self):
+        self.prebuffer = None
+        self.play_pending()
 
     async def receive_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for message in ws:
@@ -226,10 +246,11 @@ class LiveCall:
                 if peak >= 100:
                     self.heard_output = True
                     self.last_output = time.monotonic()
-                elif not self.playing:
+                elif not self.playing and self.prebuffer is None:
                     continue
                 self.playback.append(chunk)
-                self.play_pending()
+                if not self.playing and self.prebuffer is None:
+                    self.prebuffer = asyncio.get_running_loop().call_later(0.06, self.start_buffered_audio)
             elif event["type"] == "session.output_transcript.delta":
                 self.output_text = True
             elif event["type"] == "session.input_transcript.delta":
@@ -273,8 +294,7 @@ class Participation(discord.ui.View):
         if (
             not self.call.stop.is_set()
             and isinstance(member, discord.Member)
-            and member.voice
-            and member.voice.channel == self.call.channel
+            and member.id in self.call.channel.voice_states
         ):
             return True
         await interaction.response.send_message(
@@ -285,7 +305,22 @@ class Participation(discord.ui.View):
     @discord.ui.button(label="Compartir mi voz con OpenAI", style=discord.ButtonStyle.primary)
     async def join(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
         self.call.allow(interaction.user.id, True)
-        await interaction.response.send_message("Micrófono habilitado para GPT Live.", ephemeral=True)
+        await interaction.response.send_message(
+            "Micrófono habilitado. Habla unos segundos y pulsa «Comprobar mi voz» para verificar la señal.",
+            ephemeral=True,
+        )
+
+    @discord.ui.button(label="Comprobar mi voz", style=discord.ButtonStyle.secondary)
+    async def check_voice(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
+        uid = interaction.user.id
+        if uid not in self.call.allowed:
+            result = "Pulsa «Compartir mi voz con OpenAI» para activar tu micrófono."
+        elif uid in self.call.received_users:
+            elapsed = int(time.monotonic() - self.call.received_users[uid])
+            result = f"Recibí señal de tu micrófono hace {elapsed} s."
+        else:
+            result = "Tu micrófono está habilitado, pero aún no recibí señal de tu cuenta."
+        await interaction.response.send_message(result, ephemeral=True)
 
     @discord.ui.button(label="Dejar de compartir", style=discord.ButtonStyle.secondary)
     async def leave(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -395,7 +430,7 @@ class LiveVoice(commands.Cog):
                     return
                 notice = await call.channel.send(
                     "🤖 GPT Live está en este canal. Al iniciar, el propietario comparte su micrófono con OpenAI. "
-                    "Cada persona puede activar o desactivar el envío de su voz con estos botones.",
+                    "Para que te escuche, pulsa **Compartir mi voz con OpenAI**. Puedes dejar de compartir cuando quieras.",
                     view=view,
                 )
                 members = [member.display_name[:80] for member in call.channel.members if not member.bot]
@@ -540,12 +575,23 @@ class LiveVoice(commands.Cog):
         health = reader.health() if hasattr(reader, "health") else {}
         state = getattr(call.channel.guild.me, "voice", None)
         connection = call.voice._connection
+        participants = []
+        for member in call.channel.members:
+            if member.bot:
+                continue
+            status = "pendiente de activar"
+            if member.id in call.allowed:
+                timestamp = call.received_users.get(member.id)
+                status = f"señal {age(timestamp)}" if timestamp else "activo sin señal"
+            participants.append(f"{discord.utils.escape_markdown(member.display_name)} · {status}")
+        microphones = "\n".join(participants)[:850]
         return (
             f"**Diagnóstico GPT Live** · {call.reason}\n"
             f"Voz: {call.voice_name}\n"
             f"Recepción de Discord activa: {'sí' if call.voice.is_listening() else 'no'} · "
             f"Bot ensordecido: {'sí' if state and (state.deaf or state.self_deaf) else 'no'}\n"
             f"Tu voz habilitada: {'sí' if call.owner_id in call.allowed else 'no'} · "
+            f"Micrófonos habilitados: {len(call.allowed)} · Con señal: {len(call.received_users)}\n"
             f"Bloques recibidos de ti: {call.owner_frames} · Pico: {call.owner_peak}/32768\n"
             f"Errores de audio: {health.get('crypto_errors', 'N/D')} · DAVE: {health.get('dave_failures', 'N/D')}\n"
             f"DAVE listo: {'sí' if connection.can_encrypt else 'no'} · "
@@ -557,7 +603,7 @@ class LiveVoice(commands.Cog):
             f"Pico de OpenAI: {call.output_peak}/32768 · Texto de respuesta: {'sí' if call.output_text else 'no'}\n"
             f"Último envío de tu voz a OpenAI: {age(call.last_sent)}\n"
             f"Última transcripción del canal: {age(call.last_text)}\n"
-            f"Último audio con señal de OpenAI: {age(call.last_output)}"
+            f"Último audio con señal de OpenAI: {age(call.last_output)}\n{microphones}"
         )
 
     @commands.command(name="livestop", hidden=True)

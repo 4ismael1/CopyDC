@@ -21,6 +21,23 @@ def test_quiet_speaker_and_immediate_handoff():
     assert call.next_frame(1.04) == (2, quiet[:LIVE_FRAME])
 
 
+def test_guest_is_audible_over_owner_and_can_revoke():
+    call = LiveCall(None, 1)
+    owner = struct.pack("<h", 100) * (DISCORD_FRAME // 2)
+    guest = struct.pack("<h", 900) * (DISCORD_FRAME // 2)
+    call.receive_frame(1, owner)
+    call.next_frame(1)
+    call.allow(2, True)
+    call.receive_frame(1, owner)
+    call.receive_frame(2, guest)
+    _, mixed = call.next_frame(1.02)
+    assert mixed == struct.pack("<h", 1000) * (LIVE_FRAME // 2)
+    assert set(call.received_users) == {1, 2}
+    call.receive_frame(2, guest)
+    call.allow(2, False)
+    assert call.next_frame(1.04) == (None, bytes(LIVE_FRAME))
+
+
 @pytest.mark.asyncio
 async def test_playback_silence_and_restart():
     call = LiveCall(None, 1)
@@ -36,6 +53,8 @@ async def test_playback_silence_and_restart():
                 call.voice.play.assert_not_called()
                 assert not call.heard_output
                 continue
+            assert call.prebuffer is not None
+            await asyncio.sleep(0.08)
             assert call.playback.read() == pcm * 4
             for _ in range(6):
                 assert call.playback.read() == bytes(DISCORD_FRAME)

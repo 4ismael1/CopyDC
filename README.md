@@ -104,8 +104,8 @@ también `libopus` si el sistema no lo incluye.
 - El modelo recibe los nombres visibles de las personas presentes para adaptar
   el saludo. Los demás participantes pueden usar los botones del chat de voz
   para habilitar o retirar el envío de su audio a OpenAI durante esa sesión.
-- El bot identifica al hablante por la cuenta de Discord y envía una voz a la
-  vez cuando varias personas hablan juntas. Las respuestas se reproducen en el
+- El bot mezcla los micrófonos habilitados e identifica la voz predominante
+  por la cuenta de Discord. Las respuestas se reproducen en el
   canal. CopyDC no guarda grabaciones ni transcripciones.
 
 ## Convertir una imagen en sticker
