@@ -86,6 +86,13 @@ python main.py
 
 ## GPT Live en Discord
 
+Mía usa la voz Senda y saluda a quienes entran al canal. Al cerrar la llamada,
+guarda en SQLite un contador por cuenta y servidor para reconocer a quienes
+participaron. El propietario puede consultar la memoria con `c!livememoria`,
+reemplazar la nota compartida con `c!livememoria Jugamos Strinova los viernes`
+o borrar los contadores y la nota con `c!livememoria borrar`. Los cambios de
+contexto se aplican a la siguiente llamada. La nota puede mencionarse en voz alta.
+
 **LIVE-R2** · Al reiniciar en Pterodactyl, busca `LIVE-R2` y `davey=0.1.7`
 en la consola. La primera marca identifica el código y la segunda indica la
 versión instalada. Si falta la marca, comprueba que el arranque actualice

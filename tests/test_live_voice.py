@@ -7,7 +7,37 @@ from unittest.mock import Mock
 import aiohttp
 import pytest
 
-from admin_modules.live_voice_cog import DISCORD_FRAME, LIVE_FRAME, LiveCall
+import database
+from admin_modules.live_voice_cog import DISCORD_FRAME, LIVE_FRAME, LiveCall, LiveVoice, server_memory
+
+
+def test_server_memory_isolation(tmp_path, monkeypatch):
+    monkeypatch.setattr(database, "DB_FILE", str(tmp_path / "live.db"))
+    server_memory(1, participants={22}, note="Jugamos Strinova")
+    server_memory(2, participants={22}, note="Otro grupo")
+    assert server_memory(1, participants={22}) == ({22: 2}, "Jugamos Strinova")
+    assert server_memory(1, clear=True) == ({}, "")
+    assert server_memory(2) == ({22: 1}, "Otro grupo")
+
+
+@pytest.mark.asyncio
+async def test_delayed_welcome_and_reconnect():
+    member = SimpleNamespace(id=2, bot=False, display_name="Wizz")
+    guild = SimpleNamespace(get_member=lambda uid: member, me=None)
+    member.guild = guild
+    channel = SimpleNamespace(guild=guild, voice_states={2: object()})
+    inside, outside = SimpleNamespace(channel=channel), SimpleNamespace(channel=None)
+    cog = LiveVoice()
+    call = cog.call = LiveCall(channel, 1)
+    await cog.on_voice_state_update(member, outside, inside)
+    assert call.welcome(call.arrivals[2] - 0.1) is None
+    await cog.on_voice_state_update(member, inside, outside)
+    assert not call.arrivals
+    await cog.on_voice_state_update(member, outside, inside)
+    assert "Wizz" in call.welcome(call.arrivals[2])
+    await cog.on_voice_state_update(member, inside, outside)
+    await cog.on_voice_state_update(member, outside, inside)
+    assert not call.arrivals
 
 
 def test_quiet_speaker_and_immediate_handoff():
@@ -54,7 +84,7 @@ async def test_playback_silence_and_restart():
                 assert not call.heard_output
                 continue
             assert call.prebuffer is not None
-            await asyncio.sleep(0.08)
+            await asyncio.sleep(0.19)
             assert call.playback.read() == pcm * 4
             for _ in range(6):
                 assert call.playback.read() == bytes(DISCORD_FRAME)
