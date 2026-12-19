@@ -29,9 +29,12 @@ class LivePlayback(discord.AudioSource):
     def __init__(self):
         self.buffer = bytearray()
         self.lock = Lock()
+        self.empty_reads = 0
 
     def append(self, pcm: bytes) -> None:
         with self.lock:
+            if not self.buffer and not any(pcm):
+                return
             self.buffer.extend(pcm)
             if len(self.buffer) > LIVE_FRAME * 500:
                 raise RuntimeError("Live playback fell behind")
@@ -39,6 +42,10 @@ class LivePlayback(discord.AudioSource):
     def read(self) -> bytes:
         with self.lock:
             size = min(len(self.buffer) & ~1, LIVE_FRAME)
+            if not size:
+                self.empty_reads += 1
+                return bytes(DISCORD_FRAME) if self.empty_reads <= 6 else b""
+            self.empty_reads = 0
             pcm = self.buffer[:size]
             del self.buffer[:size]
         # Duplicate each mono sample into two stereo samples at twice the rate.
@@ -56,6 +63,11 @@ class LiveCall:
         self.frames: dict[int, deque[bytes]] = {}
         self.stop = asyncio.Event()
         self.playback = LivePlayback()
+        self.voice = None
+        self.playing = False
+        self.heard_output = False
+        self.heard_input = False
+        self.transcribed = False
         self.speaker: int | None = None
         self.last_voice = 0.0
         self.task: asyncio.Task | None = None
@@ -68,8 +80,10 @@ class LiveCall:
             self.frames.pop(user_id, None)
 
     def receive_frame(self, user_id: int, pcm: bytes) -> None:
-        if not self.stop.is_set() and user_id in self.allowed and len(pcm) == DISCORD_FRAME:
-            self.frames.setdefault(user_id, deque(maxlen=4)).append(pcm)
+        if not self.stop.is_set() and user_id in self.allowed and pcm:
+            frames = self.frames.setdefault(user_id, deque(maxlen=10))
+            for offset in range(0, len(pcm), DISCORD_FRAME):
+                frames.append(pcm[offset : offset + DISCORD_FRAME].ljust(DISCORD_FRAME, b"\0"))
 
     def next_frame(self, now: float) -> tuple[int | None, bytes]:
         # Hold the floor briefly through packet gaps. Never mix different speakers into one turn.
@@ -78,11 +92,11 @@ class LiveCall:
             if frames:
                 pcm = to_live_pcm(frames.popleft())
                 peak = max(abs(sample) for (sample,) in struct.iter_unpack("<h", pcm))
-                if peak >= 350:
+                if peak >= 32 or (peak and user_id == self.speaker):
                     speaking[user_id] = (peak, pcm)
         if self.speaker in speaking:
             self.last_voice = now
-        elif now - self.last_voice >= 0.24:
+        elif speaking or now - self.last_voice >= 0.24:
             self.speaker = max(speaking, key=lambda user_id: speaking[user_id][0], default=None)
             self.last_voice = now if self.speaker is not None else 0.0
         return self.speaker, speaking.get(self.speaker, (0, SILENCE))[1]
@@ -90,8 +104,23 @@ class LiveCall:
     async def send_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         loop = asyncio.get_running_loop()
         announced = None
+        start = deadline = loop.time()
+        retried = False
         while not self.stop.is_set():
             now = loop.time()
+            if not self.heard_output and now - start > 5 and not retried:
+                retried = True
+                await ws.send_json(
+                    {
+                        "type": "session.commentary.append",
+                        "delegation_id": None,
+                        "content": "¡Hola! ¿Cómo estás?"
+                        if len([m for m in self.channel.members if not m.bot]) == 1
+                        else "¡Hola, muchachos! ¿Cómo están?",
+                    }
+                )
+            if not self.heard_output and now - start > 20:
+                raise RuntimeError("GPT Live no devolvió voz tras solicitar el saludo")
             speaker, pcm = self.next_frame(now)
             if speaker is not None and speaker != announced and pcm != SILENCE:
                 member = self.channel.guild.get_member(speaker)
@@ -107,6 +136,7 @@ class LiveCall:
                     }
                 )
                 announced = speaker
+                self.heard_input = True
             if self.stop.is_set():
                 break
             if speaker not in self.allowed:
@@ -114,7 +144,26 @@ class LiveCall:
             await ws.send_json(
                 {"type": "session.input_audio.append", "audio": base64.b64encode(pcm).decode("ascii")}
             )
-            await asyncio.sleep(max(0, FRAME_SECONDS - (loop.time() - now)))
+            deadline = max(deadline + FRAME_SECONDS, loop.time() - 0.04)
+            await asyncio.sleep(max(0, deadline - loop.time()))
+
+    def play_pending(self, error=None) -> None:
+        if error:
+            log.warning("Falló la reproducción de Discord: %s", error)
+            self.stop.set()
+        if self.stop.is_set() or self.playing:
+            return
+        with self.playback.lock:
+            if len(self.playback.buffer) < 2:
+                return
+        loop = asyncio.get_running_loop()
+
+        def finished(exc):
+            self.playing = False
+            self.play_pending(exc)
+
+        self.playing = True
+        self.voice.play(self.playback, after=lambda exc: loop.call_soon_threadsafe(finished, exc))
 
     async def receive_audio(self, ws: aiohttp.ClientWebSocketResponse) -> None:
         async for message in ws:
@@ -122,7 +171,13 @@ class LiveCall:
                 continue
             event = message.json()
             if event["type"] == "session.output_audio.delta" and not self.stop.is_set():
-                self.playback.append(base64.b64decode(event["delta"], validate=True))
+                chunk = base64.b64decode(event["delta"], validate=True)
+                if any(chunk):
+                    self.heard_output = True
+                self.playback.append(chunk)
+                self.play_pending()
+            elif event["type"] == "session.input_transcript.delta":
+                self.transcribed = True
             elif event["type"] == "session.closed":
                 self.stop.set()
                 return
@@ -242,7 +297,11 @@ class LiveVoice(commands.Cog):
                 ) as ws,
             ):
                 voice = await call.channel.connect(
-                    cls=voice_recv.VoiceRecvClient, timeout=15, reconnect=False
+                    cls=voice_recv.VoiceRecvClient,
+                    timeout=15,
+                    reconnect=False,
+                    self_deaf=False,
+                    self_mute=False,
                 )
                 if call.stop.is_set():
                     return
@@ -288,13 +347,16 @@ class LiveVoice(commands.Cog):
                 if started.get("type") != "session.started":
                     raise RuntimeError(f"OpenAI Live startup failed: {started.get('error', {}).get('code')}")
                 if not call.stop.is_set():
-                    voice.play(call.playback, after=audio_finished)
+                    call.voice = voice
                     voice.listen(Sink(), after=audio_finished)
                 await call.bridge(ws)
         except (aiohttp.ClientError, discord.DiscordException, OSError, RuntimeError, ValueError) as exc:
             log.warning("Falló la sesión de voz GPT Live: %s", exc)
             await ctx.reply(
-                "Se cerró GPT Live por un problema de conexión o de audio. Revisa el registro del bot.",
+                f"Se cerró GPT Live ({type(exc).__name__}). Audio de Discord recibido: "
+                f"{'sí' if call.heard_input else 'no'}. Transcripción recibida: "
+                f"{'sí' if call.transcribed else 'no'}. Voz de OpenAI recibida: "
+                f"{'sí' if call.heard_output else 'no'}. Revisa el registro del bot.",
                 mention_author=False,
             )
         finally:
