@@ -86,7 +86,7 @@ python main.py
 
 ## GPT Live en Discord
 
-Instala el soporte de voz con `python -m pip install '.[voice]'`, agrega
+El archivo `requirements.txt` incluye las dependencias de voz. Agrega
 `OPENAI_API_KEY` al `.env` del bot y reinícialo. La clave debe pertenecer a un
 proyecto de la API con acceso a `gpt-live-1.2`. El bot necesita permisos para
 conectarse, hablar y publicar en el chat del canal de voz. En Linux, instala

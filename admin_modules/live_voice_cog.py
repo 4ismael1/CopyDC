@@ -309,7 +309,7 @@ class LiveVoice(commands.Cog):
             from discord.ext import voice_recv
         except ImportError:
             await ctx.reply(
-                "Instala las dependencias de voz con `python -m pip install '.[voice]'`.",
+                "Instala las dependencias de voz con `python -m pip install -r requirements.txt`.",
                 mention_author=False,
             )
             return
