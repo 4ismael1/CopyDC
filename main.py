@@ -4,6 +4,7 @@ import os
 import signal
 import sys
 from contextlib import suppress
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
 import discord
@@ -532,7 +533,11 @@ async def main():
             continue  # Windows uses asyncio.run's KeyboardInterrupt handling.
         installed_signals.append(signum)
 
-    log.info("Iniciando Copy...")
+    try:
+        davey_version = version("davey")
+    except PackageNotFoundError:
+        davey_version = "sin instalar"
+    log.info("Iniciando Copy... | LIVE-R2 | discord.py=%s | davey=%s", discord.__version__, davey_version)
     try:
         async with bot:
             await bot.start(BOT_TOKEN)

@@ -86,6 +86,12 @@ python main.py
 
 ## GPT Live en Discord
 
+**LIVE-R2** · Al reiniciar en Pterodactyl, busca `LIVE-R2` y `davey=0.1.7`
+en la consola. La primera marca identifica el código y la segunda indica la
+versión instalada. Si falta la marca, comprueba que el arranque actualice
+la rama `main` de `4ismael1/CopyDC` antes de instalar `requirements.txt`.
+Usa `c!livestatus` para consultar la sesión y `c!liveprueba` para probar el audio.
+
 El archivo `requirements.txt` incluye las dependencias de voz. Agrega
 `OPENAI_API_KEY` al `.env` del bot y reinícialo. La clave debe pertenecer a un
 proyecto de la API con acceso a `gpt-live-1.2`. El bot necesita permisos para
