@@ -89,7 +89,7 @@ async def test_playback_silence_and_restart():
                 continue
             assert call.prebuffer is not None
             await asyncio.sleep(0.19)
-            assert call.playback.read() == pcm * 4
+            assert call.playback.read() == struct.pack("<h", 600) * (DISCORD_FRAME // 2)
             for _ in range(6):
                 assert call.playback.read() == bytes(DISCORD_FRAME)
             assert call.playback.read() == b""
