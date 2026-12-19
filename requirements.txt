@@ -1,5 +1,6 @@
 discord.py[voice]>=2.7.1,<3
-davey>=0.2.0,<0.3
+# discord.py 2.7.1 uses the pre-0.2 DAVE transition API.
+davey==0.1.7
 discord-ext-voice-recv @ https://codeload.github.com/rdphillips7/discord-ext-voice-recv/zip/e0cc062ee2fe10311ffacdd4a4d00de707d6b1a7#sha256=9d3be94e868e6c4a9b1bcba2cd6fc65d24db4b9a1c271e52da5e75baf9f8b575
 aiohttp>=3.13,<4
 python-dotenv>=1.1,<2

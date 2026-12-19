@@ -306,10 +306,18 @@ class LiveVoice(commands.Cog):
             await ctx.reply("Configura OPENAI_API_KEY en el entorno del bot.", mention_author=False)
             return
         try:
+            import davey
             from discord.ext import voice_recv
         except ImportError:
             await ctx.reply(
                 "Instala las dependencias de voz con `python -m pip install -r requirements.txt`.",
+                mention_author=False,
+            )
+            return
+        if discord.version_info[:3] == (2, 7, 1) and hasattr(davey.DaveSession, "prepare_transition"):
+            await ctx.reply(
+                "El servidor aún carga una versión incompatible de davey. "
+                "Comprueba que Pterodactyl instale davey==0.1.7 desde requirements.txt al iniciar.",
                 mention_author=False,
             )
             return
