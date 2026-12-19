@@ -4,6 +4,7 @@ import json
 import logging
 import os
 import struct
+import time
 from collections import deque
 from contextlib import suppress
 from threading import Lock
@@ -68,6 +69,9 @@ class LiveCall:
         self.heard_output = False
         self.heard_input = False
         self.transcribed = False
+        self.owner_frames = 0
+        self.owner_peak = 0
+        self.last_sent = self.last_text = self.last_output = None
         self.speaker: int | None = None
         self.last_voice = 0.0
         self.task: asyncio.Task | None = None
@@ -81,6 +85,8 @@ class LiveCall:
 
     def receive_frame(self, user_id: int, pcm: bytes) -> None:
         if not self.stop.is_set() and user_id in self.allowed and pcm:
+            if user_id == self.owner_id:
+                self.owner_frames += 1
             frames = self.frames.setdefault(user_id, deque(maxlen=10))
             for offset in range(0, len(pcm), DISCORD_FRAME):
                 frames.append(pcm[offset : offset + DISCORD_FRAME].ljust(DISCORD_FRAME, b"\0"))
@@ -92,6 +98,8 @@ class LiveCall:
             if frames:
                 pcm = to_live_pcm(frames.popleft())
                 peak = max(abs(sample) for (sample,) in struct.iter_unpack("<h", pcm))
+                if user_id == self.owner_id:
+                    self.owner_peak = max(self.owner_peak, peak)
                 if peak >= 32 or (peak and user_id == self.speaker):
                     speaking[user_id] = (peak, pcm)
         if self.speaker in speaking:
@@ -144,6 +152,8 @@ class LiveCall:
             await ws.send_json(
                 {"type": "session.input_audio.append", "audio": base64.b64encode(pcm).decode("ascii")}
             )
+            if speaker == self.owner_id and pcm != SILENCE:
+                self.last_sent = time.monotonic()
             deadline = max(deadline + FRAME_SECONDS, loop.time() - 0.04)
             await asyncio.sleep(max(0, deadline - loop.time()))
 
@@ -174,10 +184,12 @@ class LiveCall:
                 chunk = base64.b64decode(event["delta"], validate=True)
                 if any(chunk):
                     self.heard_output = True
+                    self.last_output = time.monotonic()
                 self.playback.append(chunk)
                 self.play_pending()
             elif event["type"] == "session.input_transcript.delta":
                 self.transcribed = True
+                self.last_text = time.monotonic()
             elif event["type"] == "session.closed":
                 self.stop.set()
                 return
@@ -371,6 +383,33 @@ class LiveVoice(commands.Cog):
             if notice:
                 with suppress(discord.HTTPException):
                     await notice.edit(content="La sesión de voz de GPT Live terminó.", view=None)
+
+    @commands.command(name="livestatus", hidden=True)
+    @commands.is_owner()
+    async def live_status(self, ctx: commands.Context) -> None:
+        call = self.call
+        if not call or not call.voice:
+            await ctx.reply("GPT Live está conectando." if call else "No hay sesión activa.", mention_author=False)
+            return
+
+        def age(timestamp):
+            return "nunca" if timestamp is None else f"hace {int(time.monotonic() - timestamp)} s"
+
+        reader = getattr(call.voice, "_reader", None)
+        health = reader.health() if hasattr(reader, "health") else {}
+        state = call.channel.guild.me.voice
+        await ctx.reply(
+            "**Diagnóstico GPT Live**\n"
+            f"Recepción de Discord activa: {'sí' if call.voice.is_listening() else 'no'} · "
+            f"Bot ensordecido: {'sí' if state and (state.deaf or state.self_deaf) else 'no'}\n"
+            f"Tu voz habilitada: {'sí' if call.owner_id in call.allowed else 'no'} · "
+            f"Bloques recibidos de ti: {call.owner_frames} · Pico: {call.owner_peak}/32768\n"
+            f"Errores de audio: {health.get('crypto_errors', 'N/D')} · DAVE: {health.get('dave_failures', 'N/D')}\n"
+            f"Último envío de tu voz a OpenAI: {age(call.last_sent)}\n"
+            f"Última transcripción del canal: {age(call.last_text)}\n"
+            f"Último audio con señal de OpenAI: {age(call.last_output)}",
+            mention_author=False,
+        )
 
     @commands.command(name="livestop", hidden=True)
     @commands.is_owner()
